@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-VERSION = "0.9.14"
+VERSION = "0.9.15"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
@@ -4717,6 +4717,31 @@ def cmd_install(args):
         setup_notifications(sys.stdin.isatty())
 
 
+PLUGIN_ID = "ccdeck@ccdeck"
+
+
+def plugin_install_path():
+    """Where Claude Code keeps the installed ccdeck plugin, or None."""
+    cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
+    try:
+        entries = json.loads((cfg / "plugins" / "installed_plugins.json").read_text())["plugins"][PLUGIN_ID]
+        return Path(entries[0]["installPath"])
+    except (OSError, ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def cmd_update(_args):
+    """Update the plugin, then copy the new version to STABLE_DIR and restart the service (what /ccdeck:install does)."""
+    if not shutil.which("claude"):
+        sys.exit("`claude` isn't on PATH; update from inside Claude Code with /plugin, then run /ccdeck:install.")
+    if subprocess.run(["claude", "plugin", "update", PLUGIN_ID]).returncode:
+        sys.exit("`claude plugin update` failed (see above).")
+    path = plugin_install_path()
+    if not path or not (path / "ccdeck").is_file():
+        sys.exit("Updated, but couldn't find the plugin's files; run /ccdeck:install in Claude Code.")
+    sys.exit(subprocess.run([sys.executable, str(path / "ccdeck"), "install"]).returncode)
+
+
 def cmd_uninstall(_args):
     if SETTINGS_FILE.exists():
         settings = load_settings_strict()
@@ -4822,6 +4847,7 @@ def main():
     s.add_argument("--no-hooks", action="store_true")
     s.add_argument("--no-service", action="store_true")
     sub.add_parser("uninstall", help="remove hooks, service and launcher")
+    sub.add_parser("update", help="update the plugin and restart the service on the new version")
     s = sub.add_parser("approvals", help="allow/deny permission prompts from the dashboard (opt-in)")
     s.add_argument("mode", nargs="?", choices=["on", "off", "status"], default="status")
     s = sub.add_parser("review-requests", help="which PR review requests to list: all (yours and your teams'), "
@@ -4851,7 +4877,7 @@ def main():
         None: cmd_list, "list": cmd_list, "prs": cmd_prs, "goals": cmd_goals, "plan": cmd_plan, "report": cmd_report, "show": cmd_show, "resume": cmd_resume,
         "done": cmd_mark("done"), "undone": cmd_mark("undone"), "park": cmd_mark("park"),
         "unpark": cmd_mark("unpark"), "note": cmd_mark("note"), "serve": cmd_serve,
-        "open": cmd_open, "install": cmd_install, "approvals": cmd_approvals, "review-requests": cmd_review_requests, "notifications": cmd_notifications, "uninstall": cmd_uninstall, "hook": cmd_hook,
+        "open": cmd_open, "install": cmd_install, "approvals": cmd_approvals, "review-requests": cmd_review_requests, "notifications": cmd_notifications, "uninstall": cmd_uninstall, "update": cmd_update, "hook": cmd_hook,
         "notify-click": cmd_notify_click, "focus": cmd_focus, "preview": cmd_preview,
     }
     handlers[args.cmd](args)

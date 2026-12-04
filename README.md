@@ -70,7 +70,7 @@ git clone https://github.com/slonik923/ccdeck.git ~/ccdeck
 
 On macOS, `~/.local/bin` may not be on your `PATH`. `install` tells you if it isn't.
 
-Options: `--port 8123`, `--no-hooks`, `--no-service`. To remove everything: `ccdeck uninstall`. Your marks and notes stay in `~/.claude/ccdeck/`.
+Options: `--port 8123`, `--no-hooks`, `--no-service`. To update from a terminal: `ccdeck update` (updates the plugin, then reinstalls from it). To remove everything: `ccdeck uninstall`. Your marks and notes stay in `~/.claude/ccdeck/`.
 
 ### Clickable notifications on macOS
 
