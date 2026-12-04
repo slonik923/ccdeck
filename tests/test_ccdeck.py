@@ -3012,3 +3012,23 @@ class PreviewTest(unittest.TestCase):
             self.assertEqual(len(calls), 1)  # cached by commit
         finally:
             cc.github_json, cc.download_source = saved
+
+
+class UpdateCommandTest(unittest.TestCase):
+    def test_update_runs_plugin_update_then_installs_from_the_plugin(self):
+        cfg = TMP / "update-cfg"
+        plug = cfg / "cache" / "ccdeck"
+        plug.mkdir(parents=True, exist_ok=True)
+        (plug / "ccdeck").write_text("")
+        (cfg / "plugins").mkdir(exist_ok=True)
+        (cfg / "plugins" / "installed_plugins.json").write_text(
+            json.dumps({"plugins": {"ccdeck@ccdeck": [{"installPath": str(plug)}]}}))
+        calls = []
+        run = lambda cmd, **kw: (calls.append(cmd), mock.Mock(returncode=0))[1]
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}), \
+                mock.patch.object(cc.shutil, "which", return_value="/usr/bin/claude"), \
+                mock.patch.object(cc.subprocess, "run", run), self.assertRaises(SystemExit) as e:
+            cc.cmd_update(None)
+        self.assertEqual(e.exception.code, 0)
+        self.assertEqual(calls[0], ["claude", "plugin", "update", "ccdeck@ccdeck"])
+        self.assertEqual(calls[1][1:], [str(plug / "ccdeck"), "install"])
