@@ -62,7 +62,7 @@ if sys.argv[1:3] == ["api", "graphql"]:
 url = sys.argv[3]
 n = int(url.rsplit("/", 1)[1])
 fixtures = {
-    1: {"state": "OPEN", "isDraft": True, "reviewDecision": "", "mergeable": "MERGEABLE",
+    1: {"state": "OPEN", "isDraft": True, "reviewDecision": "", "mergeable": "MERGEABLE", "headRefOid": "c1",
         "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "SUCCESS"}]},
     2: {"state": "OPEN", "isDraft": False, "reviewDecision": "", "mergeable": "MERGEABLE",
         "statusCheckRollup": [{"status": "COMPLETED", "conclusion": "FAILURE"}]},
@@ -397,9 +397,13 @@ class ClassifyTest(unittest.TestCase):
             ({"threads_more": True, "threads": 1}, None, None, (2, ["1 review comment to answer, maybe more"], "you")),
             ({"checks": "failing"}, 9, None, (2, ["CI failing"], "you")),  # a fix comes before waiting for the base PR
             ({}, 9, None, (4, ["After #9 merges"], None)),
+            ({"queue": 2}, 9, None, (4, ["In the merge queue, #2"], None)),  # queued: its base already merged in the queue's view
+            ({"auto_merge": True, "merge": "blocked"}, None, None, (4, ["Merges by itself when ready (auto-merge)"], None)),
+            ({"auto_merge": True, "checks": "failing"}, None, None, (2, ["CI failing"], "you")),  # auto-merge won't fix CI
             ({"checks": "pending"}, None, None, (4, ["CI running"], None)),
             ({"merge": "blocked", "threads_yours": 1}, None, None, (2, ["Resolve 1 thread", "Waiting for a review or a required check"], "you")),
             ({"merge": "blocked"}, None, None, (4, ["Waiting for a review or a required check"], None)),
+            ({"merge": "blocked", "review": "review_required"}, None, None, (4, ["Waiting for a review"], None)),
             ({"merge": "unknown"}, None, None, (4, ["GitHub is still checking whether it can merge"], None)),
             ({"draft": True}, None, "s1", (2, ["Draft: look it over, then mark it ready"], "you")),  # its session waits for you
             ({"draft": True}, None, None, (2, ["Draft: look it over, then mark it ready"], "you")),
@@ -430,6 +434,27 @@ class ClassifyTest(unittest.TestCase):
             self.assertIn(step, (1, 2, 4, 5))
             self.assertTrue(texts and all(texts))
             self.assertEqual(who is None, step == 4)
+
+    def test_plan_reads_queue_and_checks_failing_ci(self):
+        """The plan keeps merge queue, auto-merge and requested reviews; a FAILURE rollup is checked
+        against the full check list, which can say it passes (fake gh: #1 passes, #2 fails)."""
+        node = {"url": "https://github.com/me/app/pull/1", "number": 1, "isInMergeQueue": True, "mergeQueueEntry": {"position": 3},
+                "autoMergeRequest": {"enabledAt": "2026-01-01T00:00:00Z"}, "reviewRequests": {"totalCount": 2},
+                "commits": {"nodes": [{"commit": {"oid": "c1", "statusCheckRollup": {"state": "FAILURE"}}}]}}
+        plan = cc.parse_pr_plan({"mine": {"nodes": [node, dict(node, url="https://github.com/me/app/pull/2", isInMergeQueue=False)]}})
+        one, two = plan["prs"]
+        self.assertEqual((one["queue"], one["auto_merge"], one["review_requests"], two["queue"]), (3, True, 2, 0))
+        cc.verify_failing(plan, time.monotonic() + 30)
+        self.assertEqual((one["checks"], one["failing"]), ("passing", []))
+        self.assertEqual(two["checks"], "failing")
+        # out of time: what GitHub said stays, and gh isn't asked (#1 would read passing if it were)
+        late = cc.parse_pr_plan({"mine": {"nodes": [node]}})
+        with mock.patch.object(cc.subprocess, "run", side_effect=AssertionError("gh called after the deadline")):
+            cc.verify_failing(late, time.monotonic() - 1)
+        self.assertEqual(late["prs"][0]["checks"], "failing")
+        moved = dict(node, commits={"nodes": [{"commit": {"oid": "c0", "statusCheckRollup": {"state": "FAILURE"}}}]})
+        stale = cc.verify_failing(cc.parse_pr_plan({"mine": {"nodes": [moved]}}), time.monotonic() + 30)["prs"][0]
+        self.assertEqual(stale["checks"], "failing")  # a new commit since: its checks don't go with the old merge state
 
     def test_review_requests_setting(self):
         """mine leaves out team requests; a cache fetched for another setting isn't shown; off fetches nothing."""
@@ -1443,6 +1468,50 @@ class HookTest(unittest.TestCase):
         finally:
             cc.running_claude_processes = saved
 
+    def test_hook_activity_after_the_transcript_clears_its_error(self):
+        """Under /remote-control Claude Code stops writing the transcript; the hooks still fire."""
+        build_fixtures()
+        sid = "s-error"
+        (cc.STATE_DIR / f"{sid}.json").unlink(missing_ok=True)
+        self.assertEqual(by_id(cc.collect(True, 10 ** 6))[sid]["state"], "error")
+        self.run_hook({"session_id": sid, "hook_event_name": "Stop"})  # ending the turn isn't activity
+        self.assertEqual(by_id(cc.collect(True, 10 ** 6))[sid]["state"], "error")
+        self.run_hook({"session_id": sid, "hook_event_name": "PostToolUse", "tool_name": "Bash"})
+        self.run_hook({"session_id": sid, "hook_event_name": "Stop"})
+        row = by_id(cc.collect(True, 10 ** 6))[sid]
+        self.assertNotEqual(row["state"], "error")
+        self.assertGreater(row["last_ts"], time.time() - 60)
+
+    def test_overlapping_hooks_keep_the_newest_activity(self):
+        """A hook that read the state before another one saved newer activity doesn't write it back older."""
+        path = cc.STATE_DIR / "s-overlap.json"
+        cc.save_json(path, {"session_id": "s-overlap", "status": "working", "active_ts": 200.0})
+        cc.save_hook_state(path, {"session_id": "s-overlap", "status": "idle", "active_ts": 100.0})
+        self.assertEqual(cc.load_json(path, {}), {"session_id": "s-overlap", "status": "idle", "active_ts": 200.0})
+        cc.save_hook_state(path, {"session_id": "s-overlap", "status": "working", "active_ts": 300.0})
+        self.assertEqual(cc.load_json(path, {})["active_ts"], 300.0)
+        # a lock file that can't be opened doesn't stop the save, and nothing raises out of the hook
+        lock = cc.STATE_DIR / ".lock"
+        lock.unlink(missing_ok=True)
+        lock.mkdir()
+        try:
+            cc.save_hook_state(path, {"session_id": "s-overlap", "status": "stopped", "active_ts": 250.0})
+        finally:
+            lock.rmdir()
+        self.assertEqual(cc.load_json(path, {}), {"session_id": "s-overlap", "status": "stopped", "active_ts": 300.0})
+        path.unlink()
+
+    def test_hook_activity_just_after_the_error_clears_it(self):
+        """A prompt half a second after the transcript's last entry is still newer: no one-second margin."""
+        build_fixtures()
+        sid = "s-error"
+        (cc.STATE_DIR / f"{sid}.json").unlink(missing_ok=True)
+        error_ts = by_id(cc.collect(True, 10 ** 6))[sid]["last_ts"]
+        cc.save_json(cc.STATE_DIR / f"{sid}.json", {"session_id": sid, "status": "stopped", "ts": error_ts + 0.6, "active_ts": error_ts + 0.5})
+        row = by_id(cc.collect(True, 10 ** 6))[sid]
+        self.assertNotEqual(row["state"], "error")
+        self.assertEqual(row["last_ts"], error_ts + 0.5)
+
     def test_print_resume_does_not_mark_session_alive(self):
         build_fixtures()
         (cc.STATE_DIR / "s-closed.json").unlink(missing_ok=True)  # only the -p process may speak for it
@@ -2005,10 +2074,11 @@ class ServerTest(unittest.TestCase):
         self.assertEqual(json.loads(self.req("/api/sessions")[1])["settings"]["review_requests"]["value"], "mine")
         self.assertEqual(set_("approvals", True)[0], 200)
         self.assertEqual(set_("notifications.desktop", False)[0], 200)
-        self.assertEqual(cc.load_json(cc.CONFIG_FILE, {}),
-                         {"review_requests": "mine", "approvals": True, "notifications": {"desktop": False}})
+        self.assertEqual(set_("terminal_tabs", True)[0], 200)
+        self.assertEqual(cc.load_json(cc.CONFIG_FILE, {}), {"review_requests": "mine", "approvals": True,
+                                                            "notifications": {"desktop": False}, "terminal_tabs": True})
         for key, value in (("review_requests", "team"), ("review_requests", []), ("review_requests", {}),
-                           ("approvals", "yes"), ("notifications.sms", True), ("token", "x"), (None, 1)):
+                           ("approvals", "yes"), ("terminal_tabs", 1), ("notifications.sms", True), ("token", "x"), (None, 1)):
             self.assertEqual(set_(key, value)[0], 400, key)
         self.assertEqual(self.req("/api/action", token=False, data={"action": "set_setting", "key": "approvals", "value": True})[0], 403)
 
@@ -2522,6 +2592,19 @@ class MacDesktopTest(unittest.TestCase):
         i = cc.mac_terminal_command("/tmp", ["claude"], "iterm")
         self.assertIn('tell application "iTerm"', i)
         self.assertTrue(any("write text" in x for x in i))
+        ti = cc.mac_terminal_command("/tmp", ["claude"], "iterm", tab=True)
+        self.assertIn("tell current window to set t to (create tab with default profile)", ti)
+        self.assertIn("set s to current session of t", ti)  # the tab made here, not whichever is selected by then
+        self.assertIn("set s to current session of (create window with default profile)", ti)  # when no window is open
+        self.assertIn('tell s to write text "cd /tmp && claude"', ti)
+        tt = cc.mac_terminal_command("/tmp", ["claude"], "terminal", tab=True)
+        self.assertIn('tell application "System Events" to keystroke "t" using command down', tt)
+        # the window is taken before ⌘T, not resolved as "front window" after the delay
+        self.assertLess(tt.index("set w to id of front window"), tt.index('tell application "System Events" to keystroke "t" using command down'))
+        self.assertIn('do script "cd /tmp && claude" in selected tab of window id w', tt)
+        # a refused keystroke (no Accessibility permission) opens a window instead, and the command runs once
+        self.assertEqual(tt[tt.index("try") + 2:tt.index("end try")][::2], ['tell application "System Events" to keystroke "t" using command down', "set made to true"])
+        self.assertIn("else", tt[tt.index("if made then"):])
 
     def test_resume_opens_the_terminal_you_use(self):
         """Both installed: the app most open sessions run in, else the one the dashboard started from."""
@@ -2614,6 +2697,73 @@ class TerminalTest(unittest.TestCase):
             del os.environ["CCDECK_TERMINAL"]
         self.assertEqual(cmd[:4], ["gh", "--", "bash", "-lc"])
         self.assertIn("cd '/tmp/it'\"'\"'s here' && claude --resume abc", cmd[4])
+
+    def test_resume_drops_the_starting_sessions_env(self):
+        """The dashboard is started by a session's hook; a claude it resumes mustn't think it's that session's child."""
+        env = cc.without_session_env({"CLAUDE_CODE_CHILD_SESSION": "1", "CLAUDE_CODE_SESSION_ID": "x", "CLAUDECODE": "1",
+                                      "CLAUDE_CODE_MESSAGING_TOKEN": "t", "CLAUDE_CODE_USE_BEDROCK": "1",
+                                      "CLAUDE_CONFIG_DIR": "/c", "PATH": "/bin"})
+        self.assertEqual(env, {"CLAUDE_CODE_USE_BEDROCK": "1", "CLAUDE_CONFIG_DIR": "/c", "PATH": "/bin"})
+
+    def test_tab_mode_uses_the_terminals_tab_flag(self):
+        saved = cc.TERMINALS, cc.shutil.which, cc.IS_MAC
+        cc.IS_MAC = False
+        cc.shutil.which = lambda b: "/usr/bin/" + b
+        try:
+            cc.TERMINALS = [("gnome-terminal", ["--"], ["--tab", "--"])]
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"], tab=True)[:4], ["gnome-terminal", "--tab", "--", "bash"])
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"], tab=False)[:3], ["gnome-terminal", "--", "bash"])
+            cc.TERMINALS = [("xterm", ["-e"], None)]  # no tabs: a window
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"], tab=True)[:3], ["xterm", "-e", "bash"])
+        finally:
+            cc.TERMINALS, cc.shutil.which, cc.IS_MAC = saved
+
+    def test_tab_mode_follows_the_setting(self):
+        self.addCleanup(lambda: cc.CONFIG_FILE.unlink(missing_ok=True))
+        saved = cc.TERMINALS, cc.shutil.which, cc.IS_MAC
+        cc.IS_MAC, cc.TERMINALS = False, [("gnome-terminal", ["--"], ["--tab", "--"])]
+        cc.shutil.which = lambda b: "/usr/bin/" + b
+        try:
+            cc.set_setting("terminal_tabs", True)
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"])[1], "--tab")
+            cc.set_setting("terminal_tabs", False)
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"])[1], "--")
+        finally:
+            cc.TERMINALS, cc.shutil.which, cc.IS_MAC = saved
+
+
+class ChecksTest(unittest.TestCase):
+    """CI state from every check on the head commit, less the runs a newer one replaced."""
+
+    @staticmethod
+    def ch(name, concl, started, wf="CI", status="COMPLETED", run=1):
+        return {"__typename": "CheckRun", "workflowName": wf, "name": name, "status": status, "conclusion": concl, "startedAt": started,
+                "detailsUrl": f"https://github.com/o/r/actions/runs/{run}/job/{abs(hash(name)) % 1000}"}
+
+    def test_replaced_runs_dont_count(self):
+        c = self.ch
+        cancelled_run = [c("lint", "CANCELLED", "10:00:00"), c("test (${{ matrix.shard }})", "CANCELLED", "10:00:00"),
+                         c("lint", "SUCCESS", "10:00:03", run=2)]
+        self.assertEqual(cc.summarize_checks(cancelled_run), "passing")
+        rerun = [c("test", "FAILURE", "10:00:00"), c("test", "SUCCESS", "10:05:00")]
+        self.assertEqual(cc.summarize_checks(rerun), "passing")
+        self.assertEqual(cc.summarize_checks(rerun[::-1][:1] + [c("test", "FAILURE", "10:09:00")]), "failing")  # re-run red
+        self.assertEqual(cc.summarize_checks(rerun[:1] + [c("test", "", "10:05:00", status="IN_PROGRESS")]), "pending")
+
+    def test_real_failures_still_count(self):
+        c = self.ch
+        self.assertEqual(cc.summarize_checks([c("deploy", "CANCELLED", "10:00:00")]), "failing")  # nothing newer replaced it
+        # run 2 failed; run 1's job started later and was cancelled: run 2's failure is the one in effect
+        self.assertEqual(cc.summarize_checks([c("unit", "FAILURE", "10:00:00", run=2), c("unit", "CANCELLED", "10:01:00", run=1)]), "failing")
+        # cancelled halfway: lint, started later in the same run, is no newer run
+        self.assertEqual(cc.summarize_checks([c("unit", "CANCELLED", "10:00:00"), c("lint", "SUCCESS", "10:01:00")]), "failing")
+        no_link = dict(c("unit", "CANCELLED", "10:00:00"), detailsUrl="")  # not from Actions: can't tell, so it counts
+        self.assertEqual(cc.summarize_checks([no_link, c("lint", "SUCCESS", "10:01:00", run=9)]), "failing")
+        self.assertEqual(cc.summarize_checks([c("lint", "SUCCESS", "10:00:00"), c("review", "CANCELLED", "10:00:00", wf="Bot"),
+                                              c("lint", "SUCCESS", "10:09:00")]), "failing")  # another workflow's run is no newer run of Bot
+        fail_fast = [c("unit", "FAILURE", "10:00:00"), c("e2e", "CANCELLED", "10:00:00"), c("report", "SKIPPED", "10:02:00")]
+        self.assertEqual(cc.summarize_checks(fail_fast), "failing")
+        self.assertEqual(cc.summarize_checks([{"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"}]), "failing")
 
 
 def tearDownModule():

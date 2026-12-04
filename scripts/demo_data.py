@@ -98,16 +98,24 @@ sys.exit(1)
 '''
 
 
-def pr(n, title, state="OPEN", draft=False, review="", checks="SUCCESS", mergeable="MERGEABLE", head=""):
+def pr(n, title, state="OPEN", draft=False, review="", checks="SUCCESS", mergeable="MERGEABLE", head="", base="main", failing=()):
+    """One PR as `gh pr view` returns it. failing: names of failed checks (the rest pass)."""
     roll = [] if checks is None else [{"status": "IN_PROGRESS" if checks == "PENDING" else "COMPLETED",
                                        "conclusion": "" if checks == "PENDING" else checks}]
+    if failing:
+        roll = [{"name": c, "workflowName": "CI", "status": "COMPLETED", "conclusion": "FAILURE", "startedAt": ts(30)} for c in failing] + \
+               [{"name": "build", "workflowName": "CI", "status": "COMPLETED", "conclusion": "SUCCESS", "startedAt": ts(30)}]
     return {"number": n, "title": title, "state": state, "isDraft": draft, "reviewDecision": review,
-            "mergeable": mergeable, "statusCheckRollup": roll, "headRefName": head}
+            "mergeable": mergeable, "statusCheckRollup": roll, "headRefName": head, "baseRefName": base}
 
 
-def gql(repo, n, title, head, base="main", draft=False, merge="CLEAN", review=None, checks="SUCCESS", said=(), mins=60):
-    """One PR as the PR view's GraphQL query returns it. said: who wrote last on each open review thread."""
+def gql(repo, n, title, head, base="main", draft=False, merge="CLEAN", review=None, checks="SUCCESS", said=(), mins=60,
+        queue=0, auto=False, asked=0):
+    """One PR as the PR view's GraphQL query returns it. said: who wrote last on each open review thread.
+    queue: its place in the merge queue (0: not queued). auto: auto-merge on. asked: reviewers asked."""
     return {"url": REPO.format(repo, n), "number": n, "title": title, "isDraft": draft, "updatedAt": ts(mins),
+            "isInMergeQueue": bool(queue), "mergeQueueEntry": {"position": queue} if queue else None,
+            "autoMergeRequest": {"enabledAt": ts(mins)} if auto else None, "reviewRequests": {"totalCount": asked},
             "headRefName": head, "baseRefName": base, "mergeStateStatus": merge, "reviewDecision": review,
             "repository": {"nameWithOwner": "acme/" + repo, "defaultBranchRef": {"name": "main"}}, "author": {"login": "you"},
             "commits": {"nodes": [{"commit": {"statusCheckRollup": {"state": checks} if checks else None}}]},
@@ -156,18 +164,29 @@ def build(home, pid):
         S("d-badges", "Update README badges", "tooling", "main", "badges", 61).say([text("Updated 4 badges and the install snippet.")], 60),
         S("d-bun", "Explore Bun for build scripts", "tooling", "spike/bun-scripts", "try bun", 2881)
         .say([text("Bun cut cold start from 1.9 s to 0.4 s; two scripts still need Node APIs.")], 2880),
+        # a stack of three PRs, the middle one failing: one chip in the list, a stack view in the details;
+        # plus a PR in another repo, which the details show apart from the stack
+        S("d-stack", "Split ledger export into a stack", "billing-api", "feat/ledger-3-ui", "split the ledger export", 26)
+        .created_pr("billing-api", 95, 25).created_pr("billing-api", 96, 24).created_pr("billing-api", 97, 23)
+        .created_pr("web-app", 302, 22)
+        .say([text("Stacked the ledger export as three PRs: query, CSV writer, download button.")], 22, ctx=188000),
         S("d-tz", "Fix timezone bug in invoices", "billing-api", "fix/invoice-tz", "fix tz", 1441)
         .created_pr("billing-api", 77, 1440).say([text("Merged.")], 1440),
     ]
     for s in sessions:
         s.write()
     prs = {
-        REPO.format("dashboard", 212): pr(212, "CSV export for reports", checks="FAILURE"),
+        REPO.format("dashboard", 212): pr(212, "CSV export for reports", checks="FAILURE", failing=("typecheck", "e2e-download")),
         REPO.format("billing-api", 88): pr(88, "Rate-limit public API", review="CHANGES_REQUESTED"),
         REPO.format("web-app", 301): pr(301, "Node 22 LTS", checks="PENDING"),
         REPO.format("web-app", 299): pr(299, "Settings dark mode", draft=True),
         REPO.format("billing-api", 90): pr(90, "Cache exchange rates", review="REVIEW_REQUIRED"),
         REPO.format("billing-api", 77): pr(77, "Invoice timezone fix", state="MERGED", review="APPROVED"),
+        REPO.format("billing-api", 95): pr(95, "Ledger export: query entries by period", review="APPROVED", head="feat/ledger-1-query"),
+        REPO.format("billing-api", 96): pr(96, "Ledger export: stream entries as CSV", review="REVIEW_REQUIRED", head="feat/ledger-2-csv",
+                                           base="feat/ledger-1-query", failing=("test-unit", "lint")),
+        REPO.format("billing-api", 97): pr(97, "Ledger export: download button", draft=True, head="feat/ledger-3-ui", base="feat/ledger-2-csv"),
+        REPO.format("web-app", 302): pr(302, "Ledger export link in the billing menu", head="feat/ledger-3-ui"),  # same branch name, other repo
     }
     reviews = [{"number": 412, "title": "Move webhooks to the event bus", "url": REPO.format("platform", 412), "isDraft": False,
                 "repository": {"name": "platform", "nameWithOwner": "acme/platform"}, "author": {"login": "sam"},
@@ -179,10 +198,15 @@ def build(home, pid):
         gql("billing-api", 88, "Rate-limit public API", "feat/rate-limit", review="CHANGES_REQUESTED", said=("dana", "reviewbot"), mins=34),
         gql("web-app", 301, "Node 22 LTS", "chore/node-22", checks="PENDING", mins=3),
         gql("web-app", 299, "Settings dark mode", "feat/settings-dark", draft=True, mins=7),
-        gql("billing-api", 90, "Cache exchange rates", "feat/fx-cache", merge="BLOCKED", review="REVIEW_REQUIRED", mins=49),
+        gql("billing-api", 90, "Cache exchange rates", "feat/fx-cache", merge="BLOCKED", review="REVIEW_REQUIRED", mins=49, asked=2),
         gql("billing-api", 93, "Refresh cached rates hourly", "feat/fx-refresh", base="feat/fx-cache", mins=45),
+        gql("billing-api", 95, "Ledger export: query entries by period", "feat/ledger-1-query", review="APPROVED", mins=25),
+        gql("billing-api", 96, "Ledger export: stream entries as CSV", "feat/ledger-2-csv", base="feat/ledger-1-query", checks="FAILURE", mins=24),
+        gql("billing-api", 97, "Ledger export: download button", "feat/ledger-3-ui", base="feat/ledger-2-csv", draft=True, mins=23),
         gql("tooling", 55, "Pin GitHub Actions to commit SHAs", "ci/pin-actions", said=("you", "you"), mins=300),
-        gql("storefront", 140, "Lazy-load product images", "perf/lazy-images", mins=150),
+        gql("storefront", 140, "Lazy-load product images", "perf/lazy-images", review="APPROVED", mins=150),
+        gql("storefront", 142, "Preload hero image", "perf/hero-preload", review="APPROVED", queue=2, mins=20),
+        gql("web-app", 305, "Upgrade ESLint to v9", "chore/eslint-9", merge="BLOCKED", review="APPROVED", checks="PENDING", auto=True, mins=12),
         gql("web-app", 256, "Remove old feature flags", "chore/flags", merge="DIRTY", mins=30 * 1440),
     ]
     gh.write_text(FAKE_GH.replace("__PRS__", repr(prs)).replace("__REVIEWS__", repr(reviews)).replace("__PLAN__", repr(plan)))

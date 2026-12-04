@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-VERSION = "0.9.9"
+VERSION = "0.9.14"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
@@ -1028,21 +1028,59 @@ _pr_lock = threading.Lock()
 FAIL = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "ERROR", "STARTUP_FAILURE"}
 
 
+def current_checks(rollup):
+    """The checks still in effect. The head commit's list also holds runs a newer one replaced, and
+    GitHub's own rollup state can't be trusted to leave them out (it flips between reads), so:
+    each check counts by its newest attempt (a failed job re-run green passes), and a cancelled
+    check doesn't count once a newer run of its workflow exists (that run replaced it; that's also how
+    cancelled `${{ matrix.x }}` names that never ran go away). A later job of the same run replaces
+    nothing: a run cancelled halfway still has a cancelled check."""
+    checks = [ch for ch in rollup or [] if isinstance(ch, dict)]
+    newest = {}
+    # newest by run, then by start: concurrent runs start their jobs in any order, so an older run's
+    # cancelled job can start after the newer run's failed one
+    order = lambda ch: (run_id(ch), ch.get("startedAt") or "")  # noqa: E731
+    for ch in checks:
+        key = (ch.get("workflowName") or "", ch.get("name") or ch.get("context") or "")
+        if key not in newest or order(ch) >= order(newest[key]):
+            newest[key] = ch
+    last_run = {}  # workflow -> its newest run's id
+    for ch in checks:
+        wf, run = ch.get("workflowName"), run_id(ch)
+        if wf and run:
+            last_run[wf] = max(last_run.get(wf, 0), run)
+    return [ch for ch in newest.values()
+            if not ((ch.get("conclusion") or "").upper() == "CANCELLED" and run_id(ch)
+                    and run_id(ch) < last_run.get(ch.get("workflowName"), 0))]
+
+
+def run_id(ch):
+    """The GitHub Actions run a check belongs to (from its link), or 0 when it isn't from Actions."""
+    m = re.search(r"/actions/runs/(\d+)", ch.get("detailsUrl") or "")
+    return int(m.group(1)) if m else 0
+
+
+def failing_checks(rollup):
+    """Names of the checks in effect that failed, in the order GitHub lists them."""
+    out = []
+    for ch in current_checks(rollup):
+        if (ch.get("conclusion") or "").upper() in FAIL or (ch.get("state") or "").upper() in ("FAILURE", "ERROR"):
+            name = ch.get("name") or ch.get("context") or "?"
+            if name not in out:
+                out.append(name)
+    return out
+
+
 def summarize_checks(rollup):
     if not rollup:
         return "none"
-    failing = pending = False
-    for ch in rollup:
-        if not isinstance(ch, dict):
-            continue
-        concl = (ch.get("conclusion") or "").upper()
-        state = (ch.get("state") or "").upper()
+    if failing_checks(rollup):
+        return "failing"
+    for ch in current_checks(rollup):
         status = (ch.get("status") or "").upper()
-        if concl in FAIL or state in ("FAILURE", "ERROR"):
-            failing = True
-        elif (status and status != "COMPLETED") or state in ("PENDING", "EXPECTED"):
-            pending = True
-    return "failing" if failing else "pending" if pending else "passing"
+        if (status and status != "COMPLETED") or (ch.get("state") or "").upper() in ("PENDING", "EXPECTED"):
+            return "pending"
+    return "passing"
 
 
 def fetch_pr(url):
@@ -1051,7 +1089,7 @@ def fetch_pr(url):
     try:
         r = subprocess.run(
             ["gh", "pr", "view", url, "--json",
-             "number,title,state,isDraft,reviewDecision,mergeable,statusCheckRollup,headRefName"],
+             "number,title,state,isDraft,reviewDecision,mergeable,statusCheckRollup,headRefName,baseRefName,isCrossRepository"],
             capture_output=True, text=True, timeout=20)
     except (OSError, subprocess.SubprocessError) as e:
         return {"error": str(e)}
@@ -1068,7 +1106,10 @@ def fetch_pr(url):
         "review": (d.get("reviewDecision") or "").lower(),  # approved | changes_requested | review_required
         "mergeable": (d.get("mergeable") or "").lower(),  # mergeable | conflicting | unknown
         "checks": summarize_checks(d.get("statusCheckRollup")),
+        "failing": failing_checks(d.get("statusCheckRollup"))[:8],  # what to fix, for the details
         "head": d.get("headRefName") or "",
+        "base": d.get("baseRefName") or "",  # with head: a stack's order
+        "fork": bool(d.get("isCrossRepository")),  # its branch is in another repo: no PR can stack on it
     }
 
 
@@ -1147,9 +1188,10 @@ PR_PLAN_QUERY = """query {
   viewer { login }
   mine: search(type: ISSUE, query: "is:pr is:open author:@me archived:false", first: 100) { pageInfo { hasNextPage } nodes { ... on PullRequest {
     url number title isDraft updatedAt headRefName baseRefName mergeStateStatus reviewDecision
+    isInMergeQueue mergeQueueEntry { position } autoMergeRequest { enabledAt } reviewRequests { totalCount }
     headRepository { nameWithOwner }
     repository { nameWithOwner defaultBranchRef { name } } author { login }
-    commits(last: 1) { nodes { commit { statusCheckRollup { state } } } }
+    commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }
     reviewThreads(first: 100) { pageInfo { hasNextPage endCursor } nodes { isResolved comments(last: 1) { nodes { author { login } } } } }
   } } }
 }"""
@@ -1208,9 +1250,31 @@ def fetch_pr_plan():
                     threads["pageInfo"] = more["pageInfo"]
                 except (ValueError, KeyError, TypeError, AttributeError):
                     break
-        return parse_pr_plan(data)
+        return verify_failing(parse_pr_plan(data), deadline)
     except (ValueError, KeyError, TypeError, AttributeError):
         return None
+
+
+def verify_failing(plan, deadline):
+    """GitHub's rollup state can read FAILURE while every check passed in a newer run (and flips
+    between reads), so a failing PR is checked against its full check list, as sessions' PRs are.
+    Also gives the failing check names. Out of time, on an error, or when the PR got a new commit in
+    between (its checks would go with the old commit's merge and review state), the rollup's answer stays."""
+    for p in plan["prs"]:
+        if p["checks"] != "failing" or time.monotonic() > deadline:
+            continue
+        try:
+            r = subprocess.run(["gh", "pr", "view", p["url"], "--json", "statusCheckRollup,headRefOid"],
+                               capture_output=True, text=True, timeout=max(1, min(20, deadline - time.monotonic())))
+            d = json.loads(r.stdout) if r.returncode == 0 else {}
+            rollup = d.get("statusCheckRollup")
+        except (OSError, subprocess.SubprocessError, ValueError, AttributeError):
+            continue
+        if p.get("head_oid") and d.get("headRefOid") != p["head_oid"]:
+            continue
+        if isinstance(rollup, list) and rollup:
+            p["checks"], p["failing"] = summarize_checks(rollup), failing_checks(rollup)[:8]
+    return plan
 
 
 _plan_state = "pending"
@@ -1278,9 +1342,15 @@ def parse_pr_plan(d):
             "merge": (n.get("mergeStateStatus") or "unknown").lower(),  # clean | blocked | behind | dirty | unstable | unknown
             "review": (n.get("reviewDecision") or "").lower(),
             "checks": ROLLUP.get(rollup, "none") if rollup else "none",
+            "head_oid": commit.get("oid") or "",  # the commit the checks are for
             # someone else spoke last: work for the author; you did: only you can resolve the thread
             "threads": sum(1 for a in last if a != viewer), "threads_yours": sum(1 for a in last if a == viewer),
             "threads_more": bool((((n.get("reviewThreads") or {}).get("pageInfo")) or {}).get("hasNextPage")),
+            # 0: not queued; else its place in the merge queue (1 merges next)
+            "queue": ((n.get("mergeQueueEntry") or {}).get("position") or 1) if n.get("isInMergeQueue") else 0,
+            "auto_merge": bool(n.get("autoMergeRequest")),
+            "review_requests": (n.get("reviewRequests") or {}).get("totalCount") or 0,
+            "failing": [],
         })
     return {"viewer": viewer, "prs": prs, "truncated": bool(((d.get("mine") or {}).get("pageInfo") or {}).get("hasNextPage"))}
 
@@ -1317,12 +1387,16 @@ def pr_step(p, stacked_on=None, session=None, now=None, working=False):
         return 4, ["Review status unknown: check GitHub"], None
     if p["merge"] == "blocked" and p["threads_yours"]:
         return 2, ["Resolve " + plural(p["threads_yours"], "thread"), "Waiting for a review or a required check"], "you"
-    if stacked_on:
+    if p.get("queue"):
+        wait = f"In the merge queue, #{p['queue']}"
+    elif stacked_on:
         wait = f"After #{stacked_on} merges"
+    elif p.get("auto_merge"):
+        wait = "Merges by itself when ready (auto-merge)"
     elif p["checks"] == "pending":
         wait = "CI running"
     elif p["merge"] == "blocked":
-        wait = "Waiting for a review or a required check"
+        wait = "Waiting for a review" if p["review"] == "review_required" else "Waiting for a review or a required check"
     elif p["merge"] not in ("clean", "has_hooks", "unstable", "behind"):
         wait = "GitHub is still checking whether it can merge"
     else:
@@ -1697,6 +1771,12 @@ def collect(include_all=False, days=DEFAULT_DAYS):
         else:
             alive = sid in peers or sid in resumed or sid in guessed_live
             s["live_source"] = "guess"
+        active = (hook or {}).get("active_ts") or 0
+        if active > s.get("last_ts", 0):
+            # The hooks saw the session work after its transcript's last entry: Claude Code stops writing the
+            # transcript in some modes (/remote-control). That entry's API error is over, and its age is wrong.
+            # No margin is needed: Claude Code waits for these hooks, so an entry they come before is newer.
+            sessions[sid] = s = dict(s, last_ts=active, api_error=False)
         if (sid in resumed or sid in peers) and not hook_live:
             hook = None  # another process resumed it; the ended one's status (ended, permission) isn't the live one's
         s["alive"] = alive
@@ -2616,17 +2696,17 @@ def setup_notifications(interactive):
         open_path(NOTIFY_SETTINGS_URL)
 
 
-TERMINALS = [  # (binary, args before the command)
-    ("gnome-terminal", ["--"]),
-    ("ptyxis", ["--new-window", "--"]),
-    ("kgx", ["-e"]),
-    ("konsole", ["-e"]),
-    ("xfce4-terminal", ["-x"]),
-    ("tilix", ["-e"]),
-    ("kitty", []),
-    ("alacritty", ["-e"]),
-    ("x-terminal-emulator", ["-e"]),
-    ("xterm", ["-e"]),
+TERMINALS = [  # (binary, args before the command for a window, for a tab or None if it can't open one)
+    ("gnome-terminal", ["--"], ["--tab", "--"]),
+    ("ptyxis", ["--new-window", "--"], ["--tab", "--"]),
+    ("kgx", ["-e"], None),
+    ("konsole", ["-e"], ["--new-tab", "-e"]),
+    ("xfce4-terminal", ["-x"], ["--tab", "-x"]),
+    ("tilix", ["-e"], None),
+    ("kitty", [], None),  # tabs need remote control turned on in kitty.conf
+    ("alacritty", ["-e"], None),
+    ("x-terminal-emulator", ["-e"], None),
+    ("xterm", ["-e"], None),
 ]
 
 
@@ -2659,31 +2739,71 @@ def mac_terminal_used():
     return {"Apple_Terminal": "terminal", "iTerm.app": "iterm"}.get(os.environ.get("TERM_PROGRAM", ""))
 
 
-def mac_terminal_command(cwd, argv, app=None):
-    """osascript that opens Terminal or iTerm and runs the command in a new window."""
+def mac_terminal_command(cwd, argv, app=None, tab=False):
+    """osascript that opens Terminal or iTerm and runs the command in a new window, or a new tab of the
+    front window when tab is set and one is open."""
     line = applescript_str(f"cd {shlex.quote(cwd)} && {shlex.join(argv)}")
     if app is None:
         has_iterm = Path("/Applications/iTerm.app").exists() or (HOME / "Applications" / "iTerm.app").exists()
         app = (mac_terminal_used() or "iterm") if has_iterm else "terminal"
+    if app == "iterm" and tab:
+        # write to the session of the tab made here: "current session of" the window would be whatever tab is
+        # selected when the write runs, which another Resume can have changed
+        return ["osascript", "-e", 'tell application "iTerm"', "-e", "activate",
+                "-e", "if current window is missing value then", "-e", "set s to current session of (create window with default profile)",
+                "-e", "else", "-e", "tell current window to set t to (create tab with default profile)",
+                "-e", "set s to current session of t", "-e", "end if",
+                "-e", f"tell s to write text {line}", "-e", "end tell"]
     if app == "iterm":
         return ["osascript", "-e", 'tell application "iTerm"', "-e", "activate",
                 "-e", "set w to (create window with default profile)",
                 "-e", f"tell current session of w to write text {line}", "-e", "end tell"]
+    if tab:
+        # Terminal has no scripting command for a new tab: press ⌘T, which needs the Accessibility permission.
+        # The window is taken before the keystroke, so bringing another window forward meanwhile changes
+        # nothing; without the permission the keystroke fails and the command opens a new window instead.
+        return ["osascript", "-e", 'tell application "Terminal"', "-e", "activate",
+                "-e", "if (count of windows) is 0 then", "-e", f"do script {line}", "-e", "else",
+                "-e", "set w to id of front window", "-e", "set made to false",
+                "-e", "try", "-e", 'tell application "System Events" to keystroke "t" using command down',
+                "-e", "set made to true", "-e", "end try",
+                "-e", "if made then", "-e", "delay 0.3", "-e", f"do script {line} in selected tab of window id w",
+                "-e", "else", "-e", f"do script {line}", "-e", "end if",
+                "-e", "end if", "-e", "end tell"]
     return ["osascript", "-e", f'tell application "Terminal" to do script {line}',
             "-e", 'tell application "Terminal" to activate']
 
 
-def terminal_command(cwd, argv):
+def terminal_tabs_enabled():
+    """config.json's terminal_tabs: Resume opens a tab in the terminal's window instead of a new window."""
+    return bool(load_json(CONFIG_FILE, {}).get("terminal_tabs"))
+
+
+def terminal_command(cwd, argv, tab=None):
+    tab = terminal_tabs_enabled() if tab is None else tab
     custom = os.environ.get("CCDECK_TERMINAL")
     if IS_MAC and (not custom or custom.strip().lower() in ("iterm", "terminal")):
-        return mac_terminal_command(cwd, argv, custom.strip().lower() if custom else None)
+        return mac_terminal_command(cwd, argv, custom.strip().lower() if custom else None, tab)
     script = f"cd {shlex.quote(cwd)} && {shlex.join(argv)}; exec \"${{SHELL:-bash}}\""
     inner = ["bash", "-lc", script]
-    candidates = [(shlex.split(custom)[0], shlex.split(custom)[1:])] if custom else TERMINALS
-    for binary, pre in candidates:
+    # a custom command is used as given: ccdeck doesn't know its tab flag
+    candidates = [(shlex.split(custom)[0], shlex.split(custom)[1:], None)] if custom else TERMINALS
+    for binary, pre, tab_pre in candidates:
         if shutil.which(binary):
-            return [binary] + pre + inner
+            return [binary] + (tab_pre if tab and tab_pre else pre) + inner
     return None
+
+
+# The Claude Code session whose hook started the dashboard: its own marks, which a claude started from the
+# dashboard must not inherit (CLAUDE_CODE_CHILD_SESSION turns its transcript saving off).
+# shortcut: names seen in Claude Code 2.x; add new per-session ones here when they turn up
+SESSION_ENV = ("CLAUDECODE", "CLAUDE_PID", "CLAUDE_EFFORT", "CLAUDE_TMPDIR", "CLAUDE_CODE_TMPDIR",
+               "CLAUDE_CODE_ENTRYPOINT", "CLAUDE_CODE_EXECPATH", "CLAUDE_CODE_SSE_PORT")
+SESSION_ENV_PREFIXES = ("CLAUDE_CODE_CHILD_", "CLAUDE_CODE_SESSION_", "CLAUDE_CODE_MESSAGING_", "CLAUDE_CODE_HOST_")
+
+
+def without_session_env(env):
+    return {k: v for k, v in env.items() if k not in SESSION_ENV and not k.startswith(SESSION_ENV_PREFIXES)}
 
 
 def open_terminal(cwd, argv):
@@ -2691,7 +2811,8 @@ def open_terminal(cwd, argv):
     cmd = terminal_command(cwd, argv)
     if not cmd:
         raise RuntimeError("No terminal emulator found; set CCDECK_TERMINAL")
-    subprocess.Popen(cmd, cwd=cwd if os.path.isdir(cwd) else None, env=user_env(desktop_env()),
+    env = without_session_env(user_env(desktop_env()))
+    subprocess.Popen(cmd, cwd=cwd if os.path.isdir(cwd) else None, env=env,
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     if cmd[0] == "osascript":
         return "iTerm" if 'tell application "iTerm"' in cmd else "Terminal"
@@ -3970,6 +4091,33 @@ def start_preview(args):
 INBOX_ACTED = ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure", "PermissionDenied", "SessionEnd")
 
 
+def save_hook_state(path, state):
+    """Save a session's hook state, keeping the newest activity time. Hooks of one session can overlap
+    (parallel tool calls, a Notification), and each writes back what it read a moment earlier: a lost
+    active_ts would bring back a stale transcript error. The lock covers only the re-read and the write,
+    and gives up after half a second, because a hook must exit fast. The lock is a nicety: when it can't be
+    had (a stuck holder, an unwritable lock file) the state is still saved, as losing the event would be worse."""
+    STATE_DIR.mkdir(parents=True, exist_ok=True, mode=0o700)
+    try:
+        lock = open(STATE_DIR / ".lock", "a")
+    except OSError:
+        lock = None
+    try:
+        for _ in range(50 if lock else 0):
+            try:
+                fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except OSError:
+                time.sleep(0.01)
+        saved = load_json(path, {}).get("active_ts") or 0
+        if saved > (state.get("active_ts") or 0):
+            state["active_ts"] = saved
+        save_json(path, state)
+    finally:
+        if lock:
+            lock.close()  # releases the lock
+
+
 def cmd_hook(_args):
     try:
         data = json.load(sys.stdin)
@@ -4008,6 +4156,7 @@ def cmd_hook(_args):
         state["status"] = "stopped"
     elif event in ("UserPromptSubmit", "PostToolUse", "PostToolUseFailure"):
         state["status"] = "working"
+        state["active_ts"] = state["ts"]  # the session did something; Stop and SessionEnd don't count
         state.pop("message", None)
     elif event == "PermissionRequest":
         state["status"] = "permission"
@@ -4039,7 +4188,7 @@ def cmd_hook(_args):
             inbox_clear_session(sid, keep_pr=event == "SessionEnd")
         except OSError:
             pass
-    save_json(path, state)
+    save_hook_state(path, state)
     close_requests(sid, event, data)
     if event == "PermissionRequest":
         decision = wait_for_approval(sid, data, state)
@@ -4219,6 +4368,7 @@ def settings_view():
     return {
         "review_requests": {"value": review_scope(),
                             "locked": "CCDECK_REVIEW_REQUESTS=0" if env("CCDECK_REVIEW_REQUESTS") == "0" else None},
+        "terminal_tabs": {"value": terminal_tabs_enabled(), "locked": None},
         "approvals": {"value": approvals_enabled(),
                       "locked": f"CCDECK_APPROVALS={env('CCDECK_APPROVALS')}" if env("CCDECK_APPROVALS") is not None else None},
         "notifications": {c: {"value": notify_enabled(c),
@@ -4228,13 +4378,13 @@ def settings_view():
 
 
 def set_setting(key, value):
-    """Save one setting to config.json. key is review_requests, approvals or notifications.<channel>.
+    """Save one setting to config.json. key is review_requests, approvals, terminal_tabs or notifications.<channel>.
     Raises ValueError for an unknown key or a value it can't take.
     The dashboard (a thread per request) and the ccdeck commands (other processes) all write config.json,
     each reading the whole file and saving it back, so a file lock keeps one from undoing another's change."""
     import fcntl
     if not (key == "review_requests" and isinstance(value, str) and value in REVIEW_SCOPES
-            or key == "approvals" and isinstance(value, bool)
+            or key in ("approvals", "terminal_tabs") and isinstance(value, bool)
             or key.startswith("notifications.") and key.split(".", 1)[1] in NOTIFY_CHANNELS and isinstance(value, bool)):
         raise ValueError(f"can't set {key} to {value!r}")
     DATA_DIR.mkdir(parents=True, exist_ok=True)
