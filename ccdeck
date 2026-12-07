@@ -4724,11 +4724,13 @@ PLUGIN_ID = "ccdeck@ccdeck"
 
 
 def plugin_entry():
-    """The installed_plugins.json entry for ccdeck (the user-scope one if there are several), or None."""
+    """The installed_plugins.json entry for ccdeck: user scope, else the project of the current directory, else the first; or None."""
     cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     try:
         entries = json.loads((cfg / "plugins" / "installed_plugins.json").read_text())["plugins"][PLUGIN_ID]
-        return next((e for e in entries if e.get("scope") == "user"), entries[0])
+        here = os.getcwd()
+        return (next((e for e in entries if e.get("scope") == "user"), None)
+                or next((e for e in entries if e.get("projectPath") == here), None) or entries[0])
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
 

@@ -3048,6 +3048,13 @@ class UpdateCommandTest(unittest.TestCase):
         self.run_update(port=9000, service=False)
         self.assertEqual(self.calls[1][1:], [str(self.new / "ccdeck"), "install", "--no-hooks", "--port", "9000", "--no-service"])
 
+    def test_without_a_user_entry_the_project_of_the_current_directory_wins(self):
+        (self.cfg / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"ccdeck@ccdeck": [
+            {"scope": "project", "installPath": str(self.old), "projectPath": "/somewhere"},
+            {"scope": "project", "installPath": str(self.new), "projectPath": os.getcwd()}]}}))
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            self.assertEqual(cc.plugin_entry()["installPath"], str(self.new))
+
     def test_plugin_cache_under_a_custom_config_dir_counts_as_the_plugin(self):
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
             with mock.patch.object(cc, "SCRIPT", self.cfg / "plugins" / "cache" / "ccdeck" / "ccdeck"):
