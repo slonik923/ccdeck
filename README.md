@@ -49,6 +49,8 @@ The plugin adds these commands to Claude Code:
 
 `/ccdeck:install` copies ccdeck to `~/.local/share/ccdeck`, and the service and command run from that copy. Nothing points at the plugin's versioned cache folder.
 
+**Updates from a terminal.** If you installed the plugin, `ccdeck update` updates it and restarts the service on the new version, keeping its port. It needs the plugin: with a clone, run `git pull` instead.
+
 **Updates.** After a plugin update, the next session's hooks report the new version, and the running dashboard restarts itself on it within a few seconds; an open dashboard tab reloads too. The header and the footer show the version that is running. (Dashboards older than 0.4.3 can't do this yet: restart once with `/ccdeck:install`.)
 
 ### From a clone (always-on service, `ccdeck` command)
