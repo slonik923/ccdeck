@@ -49,6 +49,8 @@ The plugin adds these commands to Claude Code:
 
 `/ccdeck:install` copies ccdeck to `~/.local/share/ccdeck`, and the service and command run from that copy. Nothing points at the plugin's versioned cache folder.
 
+**Updates from a terminal.** If you installed the plugin, `ccdeck update` updates it and restarts the service on the new version, keeping its port. It needs the plugin: with a clone, run `git pull` instead.
+
 **Updates.** After a plugin update, the next session's hooks report the new version, and the running dashboard restarts itself on it within a few seconds; an open dashboard tab reloads too. The header and the footer show the version that is running. (Dashboards older than 0.4.3 can't do this yet: restart once with `/ccdeck:install`.)
 
 ### From a clone (always-on service, `ccdeck` command)
@@ -70,7 +72,7 @@ git clone https://github.com/slonik923/ccdeck.git ~/ccdeck
 
 On macOS, `~/.local/bin` may not be on your `PATH`. `install` tells you if it isn't.
 
-Options: `--port 8123`, `--no-hooks`, `--no-service`. To update from a terminal: `ccdeck update` (updates the plugin, then reinstalls from it). To remove everything: `ccdeck uninstall`. Your marks and notes stay in `~/.claude/ccdeck/`.
+Options: `--port 8123`, `--no-hooks`, `--no-service`. To remove everything: `ccdeck uninstall`. Your marks and notes stay in `~/.claude/ccdeck/`.
 
 ### Clickable notifications on macOS
 

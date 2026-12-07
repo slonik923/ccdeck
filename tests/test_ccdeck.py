@@ -3015,20 +3015,42 @@ class PreviewTest(unittest.TestCase):
 
 
 class UpdateCommandTest(unittest.TestCase):
-    def test_update_runs_plugin_update_then_installs_from_the_plugin(self):
-        cfg = TMP / "update-cfg"
-        plug = cfg / "cache" / "ccdeck"
-        plug.mkdir(parents=True, exist_ok=True)
-        (plug / "ccdeck").write_text("")
-        (cfg / "plugins").mkdir(exist_ok=True)
-        (cfg / "plugins" / "installed_plugins.json").write_text(
-            json.dumps({"plugins": {"ccdeck@ccdeck": [{"installPath": str(plug)}]}}))
-        calls = []
-        run = lambda cmd, **kw: (calls.append(cmd), mock.Mock(returncode=0))[1]
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(cfg)}), \
+    def setUp(self):
+        self.cfg = Path(tempfile.mkdtemp(dir=TMP))
+        self.addCleanup(shutil.rmtree, self.cfg, True)
+        (self.cfg / "plugins").mkdir()
+        self.new, self.old = self.cfg / "cache" / "0.9.15", self.cfg / "cache" / "old-project-copy"
+        for d in (self.new, self.old):
+            d.mkdir(parents=True)
+            (d / "ccdeck").write_text("")
+        (self.cfg / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"ccdeck@ccdeck": [
+            {"scope": "project", "installPath": str(self.old), "projectPath": "/somewhere"},
+            {"scope": "user", "installPath": str(self.new)}]}}))
+        self.calls = []
+
+    def run_update(self, port=None, service=True):
+        run = lambda cmd, **kw: (self.calls.append(cmd), mock.Mock(returncode=0))[1]
+        unit = self.cfg / "ccdeck.service"
+        unit.write_text("[Service]\nExecStart=/usr/bin/python3 /x/ccdeck serve --port 8123\n")
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}), \
+                mock.patch.object(cc, "UNIT_FILE", unit if service else self.cfg / "none"), \
                 mock.patch.object(cc.shutil, "which", return_value="/usr/bin/claude"), \
                 mock.patch.object(cc.subprocess, "run", run), self.assertRaises(SystemExit) as e:
-            cc.cmd_update(None)
+            cc.cmd_update(argparse.Namespace(port=port))
         self.assertEqual(e.exception.code, 0)
-        self.assertEqual(calls[0], ["claude", "plugin", "update", "ccdeck@ccdeck"])
-        self.assertEqual(calls[1][1:], [str(plug / "ccdeck"), "install"])
+
+    def test_update_uses_the_user_scope_entry_and_keeps_the_service_port(self):
+        self.run_update()
+        self.assertEqual(self.calls[0], ["claude", "plugin", "update", "ccdeck@ccdeck", "--scope", "user"])
+        self.assertEqual(self.calls[1][1:], [str(self.new / "ccdeck"), "install", "--no-hooks", "--port", "8123"])
+
+    def test_update_overrides_the_port_and_skips_a_service_that_wasnt_there(self):
+        self.run_update(port=9000, service=False)
+        self.assertEqual(self.calls[1][1:], [str(self.new / "ccdeck"), "install", "--no-hooks", "--port", "9000", "--no-service"])
+
+    def test_plugin_cache_under_a_custom_config_dir_counts_as_the_plugin(self):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
+            with mock.patch.object(cc, "SCRIPT", self.cfg / "plugins" / "cache" / "ccdeck" / "ccdeck"):
+                self.assertTrue(cc.running_from_plugin())
+            with mock.patch.object(cc, "SCRIPT", self.cfg / "elsewhere" / "ccdeck"):
+                self.assertFalse(cc.running_from_plugin())
