@@ -4507,6 +4507,9 @@ def refresh_stable_copy():
             return
         sync_stable_copy()
         if service_installed():
+            # shortcut: the restart blocks the SessionStart hook (5 s budget; systemctl/launchctl allow 30 s each) and runs before
+            # save_hook_state(). A cut-off restart should heal at the next hook event, which reports the new version to the
+            # dashboard. Move it to a detached helper if sessions are seen starting slowly after an update (PR #59 review).
             restart_service()
     except Exception as e:
         print(f"ccdeck: could not refresh {STABLE_DIR}: {e!r}", file=sys.stderr)
