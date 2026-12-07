@@ -4728,9 +4728,9 @@ def plugin_entry():
     cfg = Path(os.environ.get("CLAUDE_CONFIG_DIR") or HOME / ".claude")
     try:
         entries = json.loads((cfg / "plugins" / "installed_plugins.json").read_text())["plugins"][PLUGIN_ID]
-        here = os.getcwd()
+        here = Path.cwd().resolve()  # resolved: /var and /private/var are the same folder on macOS
         return (next((e for e in entries if e.get("scope") == "user"), None)
-                or next((e for e in entries if e.get("projectPath") == here), None) or entries[0])
+                or next((e for e in entries if e.get("projectPath") and Path(e["projectPath"]).resolve() == here), None) or entries[0])
     except (OSError, ValueError, KeyError, IndexError, TypeError):
         return None
 

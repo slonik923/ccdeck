@@ -3049,9 +3049,11 @@ class UpdateCommandTest(unittest.TestCase):
         self.assertEqual(self.calls[1][1:], [str(self.new / "ccdeck"), "install", "--no-hooks", "--port", "9000", "--no-service"])
 
     def test_without_a_user_entry_the_project_of_the_current_directory_wins(self):
+        link = self.cfg / "cwd-link"  # a symlinked spelling of the current directory
+        link.symlink_to(os.getcwd())
         (self.cfg / "plugins" / "installed_plugins.json").write_text(json.dumps({"plugins": {"ccdeck@ccdeck": [
             {"scope": "project", "installPath": str(self.old), "projectPath": "/somewhere"},
-            {"scope": "project", "installPath": str(self.new), "projectPath": os.getcwd()}]}}))
+            {"scope": "project", "installPath": str(self.new), "projectPath": str(link)}]}}))
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(self.cfg)}):
             self.assertEqual(cc.plugin_entry()["installPath"], str(self.new))
 
