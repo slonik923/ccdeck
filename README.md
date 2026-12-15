@@ -76,7 +76,7 @@ Options: `--port 8123`, `--no-hooks`, `--no-service`. To remove everything: `ccd
 
 ### Clickable notifications on macOS
 
-Clicking a ccdeck notification should take you to that session's tab in Terminal or iTerm. On macOS that needs [`terminal-notifier`](https://github.com/julienXX/terminal-notifier); without it, notifications are sent with `osascript`, and macOS opens Script Editor when you click one.
+Clicking a ccdeck notification should take you to that session's tab in Terminal, iTerm or Warp. On macOS that needs [`terminal-notifier`](https://github.com/julienXX/terminal-notifier); without it, notifications are sent with `osascript`, and macOS opens Script Editor when you click one.
 
 ```bash
 ccdeck notifications setup
@@ -165,7 +165,7 @@ Each card shows:
 
 Each card has these buttons:
 - **Resume ▸** opens a new terminal window in the session's folder and runs `claude --resume <id>`.
-- **Go to tab** replaces it while the session is open: it switches to the terminal tab the session runs in, instead of starting a second `claude` on it. This works in gnome-terminal (X11 and Wayland), tmux (window and pane), and iTerm2 and Terminal.app on macOS. In other terminals the dashboard says where the session is open and doesn't start a second one.
+- **Go to tab** replaces it while the session is open: it switches to the terminal tab the session runs in, instead of starting a second `claude` on it. This works in gnome-terminal (X11 and Wayland), tmux (window and pane), iTerm2, Terminal.app and Warp on macOS. In other terminals the dashboard says where the session is open and doesn't start a second one.
 - **Copy cmd** copies that same command.
 - **Folder** opens the session's folder in the file manager.
 - **↻ PRs** re-checks the PR states now.
@@ -174,12 +174,12 @@ Each card has these buttons:
 Keyboard: `/` jumps to the filter box, `j` / `k` move between sessions, `Enter` opens the details, `r` resumes, `.` opens the actions menu (then `C` `O` `R` `P` `N` `D`), and `Esc` closes whatever is open.
 
 The terminal used for **Resume ▸**:
-- **On macOS:** the one you use. With both Terminal and iTerm installed, that's the one most of your open sessions run in, or else the one the dashboard was started from; with only Terminal, Terminal. Set `CCDECK_TERMINAL=terminal` or `iterm` to choose.
+- **On macOS:** the one you use. With iTerm or Warp installed as well as Terminal, that's the one most of your open sessions run in, or else the one the dashboard was started from; with only Terminal, Terminal. Set `CCDECK_TERMINAL=terminal`, `iterm` or `warp` to choose. Warp has no scripting, so ccdeck writes a tab config to `~/.warp/tab_configs` and opens it.
 - **On Linux:** the first one found from GNOME Terminal, Ptyxis, Console, Konsole, xfce4-terminal, Tilix, kitty, Alacritty and xterm.
 
 Any other terminal works through `CCDECK_TERMINAL`, for example `CCDECK_TERMINAL="wezterm start --"`. macOS asks once whether ccdeck may control Terminal or iTerm.
 
-**Resume in a new tab** (in the dashboard's settings, saved as `terminal_tabs` in `config.json`) opens a tab in the terminal's window instead of a new window. It works in GNOME Terminal, Ptyxis, Konsole, xfce4-terminal, iTerm and Terminal; the others, and a `CCDECK_TERMINAL` command, still open a window. Terminal.app has no scripting command for tabs, so ccdeck presses ⌘T, and macOS asks once for the Accessibility permission. Without it, the session opens in a new window.
+**Resume in a new tab** (in the dashboard's settings, saved as `terminal_tabs` in `config.json`) opens a tab in the terminal's window instead of a new window. It works in GNOME Terminal, Ptyxis, Konsole, xfce4-terminal, iTerm, Terminal and Warp; the others, and a `CCDECK_TERMINAL` command, still open a window. Terminal.app has no scripting command for tabs, so ccdeck presses ⌘T, and macOS asks once for the Accessibility permission. Without it, the session opens in a new window.
 
 ## Trying a change before it's released
 
@@ -234,7 +234,7 @@ ccdeck preview 16      try PR #16 next to your dashboard (ccdeck preview stop)
 - **Dashboard autostart.** With the plugin, the `SessionStart` hook starts `ccdeck serve` in the background when nothing answers on the port; it logs to `~/.claude/ccdeck/serve.log`. It doesn't do this when the systemd service or launchd agent is installed. To turn it off, set `CCDECK_AUTOSTART=0`.
 - **Notifications** appear when a session moves into *Needs you*, *PRs to fix* or *Your turn*. Clicking one goes to that session's terminal tab:
   - **Linux:** it raises the window in gnome-terminal (or selects the tmux pane). That needs PyGObject (`python3-gi`, preinstalled on GNOME); without it, notifications come from `notify-send` and clicking them does nothing.
-  - **macOS:** it switches to the tab in Terminal or iTerm. That needs `terminal-notifier` 3 or later, which `ccdeck notifications setup` installs (or upgrades) and gets allowed (see [Clickable notifications on macOS](#clickable-notifications-on-macos)). Without it, notifications come from `osascript`, and clicking one only opens Script Editor.
+  - **macOS:** it switches to the tab in Terminal, iTerm or Warp. That needs `terminal-notifier` 3 or later, which `ccdeck notifications setup` installs (or upgrades) and gets allowed (see [Clickable notifications on macOS](#clickable-notifications-on-macos)). Without it, notifications come from `osascript`, and clicking one only opens Script Editor.
 
   Turn them off or on with `ccdeck notifications off|on`, or one channel at a time with `ccdeck notifications desktop off` (desktop is the only channel so far). The setting lives in ccdeck's `config.json`; `CCDECK_NOTIFY=0` turns them all off whatever it says.
 - **The bell** at the top right lists the notifications you haven't acted on, at most one per session, and each session with one shows a bell next to its title. A notification goes away as soon as you act on it: you send the session another message, answer its permission prompt, click the desktop notification, or the session closes. PR notifications stay available after the session closes until the PR state changes or you dismiss them. You can also dismiss one, or clear them all, from the bell's menu. Clicking one opens its session's details, where the whole notification comes first, with a Dismiss button. On Linux with PyGObject, the desktop notification is withdrawn at the same time; without it, and on macOS, it stays in the desktop's list until you close it.
