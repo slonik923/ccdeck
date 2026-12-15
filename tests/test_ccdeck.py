@@ -10,6 +10,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shlex
 import shutil
 import stat
@@ -2730,6 +2731,104 @@ class TerminalTest(unittest.TestCase):
             self.assertEqual(cc.terminal_command("/tmp", ["claude"])[1], "--")
         finally:
             cc.TERMINALS, cc.shutil.which, cc.IS_MAC = saved
+
+
+class WarpTest(unittest.TestCase):
+    ID = "97149ae741f44ba88a68bd1419729310"
+
+    def run_hook(self, payload, sender, env):
+        with mock.patch.object(cc, "find_claude_ancestor", return_value=sender), \
+                mock.patch.object(cc, "pid_is_headless", lambda p: False), \
+                mock.patch.dict(os.environ, env), mock.patch.object(sys, "stdin", io.StringIO(json.dumps(payload))):
+            for k in ("WARP_TERMINAL_SESSION_UUID", "TMUX"):  # the tests may themselves run in Warp or tmux
+                if k not in env:
+                    os.environ.pop(k, None)
+            cc.cmd_hook(None)
+
+    def test_resume_runs_in_a_warp_tab_config(self):
+        import tomllib
+        cwd = "/Users/me/my \"dir\" ü"
+        cmd = cc.mac_terminal_command(cwd, ["claude", "--resume", "abc"], "warp")
+        self.assertEqual(cmd[0], "open")
+        name = re.fullmatch(r"warp://tab_config/([\w.-]+)\?new_window=true", cmd[1]).group(1)  # a URL: no quoting needed
+        config = tomllib.loads((cc.WARP_TAB_CONFIGS / f"{name}.toml").read_text())  # Warp reads it once the URL opens
+        self.assertEqual(config["panes"][0]["directory"], cwd)
+        self.assertEqual(config["panes"][0]["commands"], [f"cd {shlex.quote(cwd)} && claude --resume abc"])
+        tab = cc.mac_terminal_command("/tmp", ["claude"], "warp", tab=True)
+        self.assertRegex(tab[1], r"^warp://tab_config/[\w.-]+$")  # a tab of the active window is Warp's default
+        self.assertTrue((cc.WARP_TAB_CONFIGS / f"{tab[1].rsplit('/', 1)[1]}.toml").exists())
+        with mock.patch.object(cc, "terminal_command", return_value=tab), mock.patch.object(cc.subprocess, "Popen"):
+            self.assertEqual(cc.open_terminal("/tmp", ["claude"]), "Warp")
+
+    def test_earlier_warp_tab_configs_are_cleared_away(self):
+        cc.WARP_TAB_CONFIGS.mkdir(parents=True, exist_ok=True)
+        old, recent, mine = (cc.WARP_TAB_CONFIGS / n for n in ("ccdeck-resume-1.toml", "ccdeck-resume-2.toml", "dev.toml"))
+        for f in (old, recent, mine):
+            f.write_text('name = "x"\n')
+        os.utime(old, (time.time() - 120,) * 2)
+        os.utime(mine, (time.time() - 120,) * 2)
+        name = cc.warp_tab_config("/tmp", ["claude"])
+        self.assertFalse(old.exists())    # Warp read it long ago
+        self.assertTrue(recent.exists())  # it may not have yet
+        self.assertTrue(mine.exists())    # your own tab configs are left alone
+        self.assertNotEqual(name, cc.warp_tab_config("/tmp", ["claude"]))  # two Resumes in a row: two files
+
+    def test_resume_opens_warp_when_you_use_it(self):
+        procs = {10: (9, "claude"), 9: (8, "-zsh"), 8: (1, "/Applications/Warp.app/Contents/MacOS/stable"),
+                 20: (1, "/System/Applications/Utilities/Terminal.app/Contents/MacOS/Terminal")}
+        def app_for(peers, term_program="", installed=("Warp.app",)):
+            with mock.patch.object(cc, "peer_sessions", lambda: {f"s{p}": {"pid": p, "pids": [p]} for p in peers}), \
+                    mock.patch.object(cc, "proc_ppid", lambda p: procs.get(p, (None,))[0]), \
+                    mock.patch.object(cc, "proc_cmdline", lambda p: procs[p][1].split() if p in procs else []), \
+                    mock.patch.object(cc, "_process_argv", lambda p: []), \
+                    mock.patch.object(cc, "warp_tab_config", lambda cwd, argv: "t"), \
+                    mock.patch.object(cc.Path, "exists", lambda self: any(b in str(self) for b in installed)), \
+                    mock.patch.dict(os.environ, {"TERM_PROGRAM": term_program}):
+                cmd = cc.mac_terminal_command("/tmp", ["claude"])
+            return "warp" if cmd[0] == "open" else "iterm" if 'tell application "iTerm"' in cmd else "terminal"
+        self.assertEqual(app_for([10]), "warp")
+        self.assertEqual(app_for([10, 20]), "terminal")                      # a tie: Terminal
+        self.assertEqual(app_for([], "WarpTerminal"), "warp")                # the dashboard was started from Warp
+        self.assertEqual(app_for([], "WarpTerminal", installed=()), "terminal")  # Warp isn't installed
+        self.assertEqual(app_for([]), "terminal")                            # nothing says: not Warp
+        self.assertEqual(app_for([], installed=("Warp.app", "iTerm.app")), "iterm")  # as before Warp was known
+        with mock.patch.object(cc, "IS_MAC", True), mock.patch.object(cc, "warp_tab_config", lambda cwd, argv: "t"), \
+                mock.patch.dict(os.environ, {"CCDECK_TERMINAL": "Warp"}):
+            self.assertEqual(cc.terminal_command("/tmp", ["claude"], tab=False), ["open", "warp://tab_config/t?new_window=true"])
+
+    def test_focus_commands(self):
+        with mock.patch.object(cc.shutil, "which", lambda b: "/usr/bin/" + b), mock.patch.object(cc, "IS_MAC", True):
+            self.assertEqual(cc.focus_commands({"WARP_TERMINAL_SESSION_UUID": self.ID}, None),
+                             [("Warp", [["open", f"warp://session/{self.ID}"]])])
+            self.assertEqual(cc.focus_commands({"WARP_TERMINAL_SESSION_UUID": "x; rm -rf ~"}, None), [])
+            tmux = cc.focus_commands({"WARP_TERMINAL_SESSION_UUID": self.ID, "TMUX_PANE": "%1"}, None)
+            self.assertEqual([label for label, _ in tmux], ["tmux"])  # in tmux, Warp's id is the tmux server's tab
+
+    def test_the_hook_saves_the_warp_session_so_a_click_can_go_to_it(self):
+        build_fixtures()
+        sid, me = "s-closed", os.getpid()
+        path = cc.STATE_DIR / f"{sid}.json"
+        path.unlink(missing_ok=True)
+        self.addCleanup(path.unlink, missing_ok=True)
+        hook = {"session_id": sid, "hook_event_name": "UserPromptSubmit", "cwd": str(WORK)}
+        self.run_hook(hook, me, {"WARP_TERMINAL_SESSION_UUID": self.ID})
+        self.assertEqual(cc.warp_session_of(me), self.ID)
+        self.assertIsNone(cc.warp_session_of(me + 1))
+        ran = []
+        with mock.patch.object(cc, "USE_PROC", False), mock.patch.object(cc, "IS_MAC", True), \
+                mock.patch.object(cc, "proc_tty", lambda pid: None), mock.patch.object(cc, "tmux_pane_of_tty", lambda tty: None), \
+                mock.patch.object(cc.shutil, "which", lambda b: "/usr/bin/" + b), \
+                mock.patch.object(cc.subprocess, "run", lambda c, **kw: ran.append(c) or subprocess.CompletedProcess(c, 0, "", "")):
+            self.assertEqual(cc.focus_terminal(me), "Warp")
+        self.assertEqual(ran, [["open", f"warp://session/{self.ID}"]])
+        state = json.loads(path.read_text())
+        cc.save_json(path, dict(state, warp=dict(state["warp"], pid_start=1.0)))  # that pid is another process now
+        self.assertIsNone(cc.warp_session_of(me))
+        self.run_hook(dict(hook, hook_event_name="PostToolUse"), me, {"WARP_TERMINAL_SESSION_UUID": self.ID})
+        self.run_hook(dict(hook, hook_event_name="PostToolUse"), me + 1, {})  # another process of the session
+        self.assertEqual(cc.warp_session_of(me), self.ID)
+        self.run_hook(dict(hook, hook_event_name="PostToolUse"), me, {"WARP_TERMINAL_SESSION_UUID": self.ID, "TMUX": "/t,1,0"})
+        self.assertNotIn("warp", json.loads(path.read_text()))  # in tmux inside Warp: the pane, not a tab
 
 
 class ChecksTest(unittest.TestCase):

@@ -43,7 +43,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote, urlparse
 
-VERSION = "0.9.15"
+VERSION = "0.9.16"
 HOME = Path.home()
 CLAUDE_DIR = Path(os.environ.get("CLAUDE_CONFIG_DIR", HOME / ".claude"))
 PROJECTS_DIR = CLAUDE_DIR / "projects"
@@ -2686,7 +2686,7 @@ def setup_notifications(interactive):
         else:
             auth = terminal_notifier_authorization()
     if auth == "authorized":
-        print("Notifications are clickable: a click goes to the session's Terminal or iTerm tab.")
+        print("Notifications are clickable: a click goes to the session's Terminal, iTerm or Warp tab.")
         print("  The first click may ask whether terminal-notifier can control Terminal: choose OK.")
         return
     print("macOS doesn't allow terminal-notifier's notifications yet. In System Settings > Notifications >")
@@ -2710,8 +2710,12 @@ TERMINALS = [  # (binary, args before the command for a window, for a tab or Non
 ]
 
 
+MAC_TERMINALS = ("terminal", "iterm", "warp")  # in this order a tie is broken
+MAC_TERM_PROGRAMS = {"Apple_Terminal": "terminal", "iTerm.app": "iterm", "WarpTerminal": "warp"}
+
+
 def mac_terminal_app_of(pid):
-    """"terminal" or "iterm": the macOS terminal app a process runs in (its nearest such ancestor), or None."""
+    """"terminal", "iterm" or "warp": the macOS terminal app a process runs in (its nearest such ancestor), or None."""
     for _ in range(12):
         if not pid or pid <= 1:
             return None
@@ -2721,13 +2725,19 @@ def mac_terminal_app_of(pid):
             return "terminal"
         if "/iTerm.app/" in exe or "/iTerm2.app/" in exe:
             return "iterm"
+        if "/Warp.app/" in exe:  # shortcut: Warp Preview (WarpPreview.app) has its own URL scheme and folders
+            return "warp"
         pid = proc_ppid(pid)
     return None
 
 
+def mac_app_installed(bundle):
+    return (Path("/Applications") / bundle).exists() or (HOME / "Applications" / bundle).exists()
+
+
 def mac_terminal_used():
-    """The terminal you use, when both are installed: the one most of your open sessions run in, else the
-    one the dashboard was started from (a session's hook starts it), else None."""
+    """The terminal you use, when more than one is installed: the one most of your open sessions run in, else
+    the one the dashboard was started from (a session's hook starts it), else None."""
     try:
         # one vote per session: the first of its processes that runs in a terminal (it can also be open in an IDE)
         apps = [a for peer in peer_sessions().values()
@@ -2735,17 +2745,50 @@ def mac_terminal_used():
     except Exception:  # finding out is a nicety: never fail opening a terminal over it
         apps = []
     if apps:
-        return max(("terminal", "iterm"), key=apps.count)  # a tie goes to Terminal
-    return {"Apple_Terminal": "terminal", "iTerm.app": "iterm"}.get(os.environ.get("TERM_PROGRAM", ""))
+        return max(MAC_TERMINALS, key=apps.count)  # a tie goes to the first: Terminal
+    return MAC_TERM_PROGRAMS.get(os.environ.get("TERM_PROGRAM", ""))
+
+
+WARP_TAB_CONFIGS = HOME / ".warp" / "tab_configs"
+
+
+def toml_str(s):
+    # a JSON string is a TOML basic string, but for \u escapes of surrogates (hence the raw UTF-8) and a raw DEL
+    return json.dumps(s, ensure_ascii=False).replace("\x7f", "\\u007f")
+
+
+def warp_tab_config(cwd, argv):
+    """Write a Warp tab config that runs argv in cwd and return its name, for warp://tab_config/<name>.
+    Warp lists every file in that folder in its tab-config menu, and reads one as soon as its URL is opened."""
+    WARP_TAB_CONFIGS.mkdir(parents=True, exist_ok=True)
+    # one file per Resume, so two in a row can't overwrite each other's before Warp reads it. Earlier ones
+    # are removed here rather than by a timer: a minute old, Warp has long read them, and at most one is
+    # left in the menu between Resumes
+    for old in WARP_TAB_CONFIGS.glob("ccdeck-resume-*.toml"):
+        try:
+            if time.time() - old.stat().st_mtime > 60:
+                old.unlink()
+        except OSError:
+            pass
+    name = f"ccdeck-resume-{time.time_ns()}"
+    (WARP_TAB_CONFIGS / f"{name}.toml").write_text(
+        f"name = {toml_str('ccdeck: ' + os.path.basename(cwd.rstrip('/')))}\n\n"
+        f'[[panes]]\nid = "main"\ntype = "terminal"\ndirectory = {toml_str(cwd)}\n'
+        f"commands = [{toml_str(f'cd {shlex.quote(cwd)} && {shlex.join(argv)}')}]\n")
+    return name
 
 
 def mac_terminal_command(cwd, argv, app=None, tab=False):
-    """osascript that opens Terminal or iTerm and runs the command in a new window, or a new tab of the
+    """The command that opens Terminal, iTerm or Warp and runs argv in a new window, or a new tab of the
     front window when tab is set and one is open."""
     line = applescript_str(f"cd {shlex.quote(cwd)} && {shlex.join(argv)}")
     if app is None:
-        has_iterm = Path("/Applications/iTerm.app").exists() or (HOME / "Applications" / "iTerm.app").exists()
-        app = (mac_terminal_used() or "iterm") if has_iterm else "terminal"
+        installed = ["terminal"] + [a for a, bundle in (("iterm", "iTerm.app"), ("warp", "Warp.app")) if mac_app_installed(bundle)]
+        used = mac_terminal_used() if len(installed) > 1 else None
+        app = used if used in installed else ("iterm" if "iterm" in installed else "terminal")
+    if app == "warp":
+        # Warp has no AppleScript; a tab config runs commands, in a tab of the active window by default
+        return ["open", f"warp://tab_config/{warp_tab_config(cwd, argv)}" + ("" if tab else "?new_window=true")]
     if app == "iterm" and tab:
         # write to the session of the tab made here: "current session of" the window would be whatever tab is
         # selected when the write runs, which another Resume can have changed
@@ -2782,7 +2825,7 @@ def terminal_tabs_enabled():
 def terminal_command(cwd, argv, tab=None):
     tab = terminal_tabs_enabled() if tab is None else tab
     custom = os.environ.get("CCDECK_TERMINAL")
-    if IS_MAC and (not custom or custom.strip().lower() in ("iterm", "terminal")):
+    if IS_MAC and (not custom or custom.strip().lower() in MAC_TERMINALS):
         return mac_terminal_command(cwd, argv, custom.strip().lower() if custom else None, tab)
     script = f"cd {shlex.quote(cwd)} && {shlex.join(argv)}; exec \"${{SHELL:-bash}}\""
     inner = ["bash", "-lc", script]
@@ -2816,6 +2859,8 @@ def open_terminal(cwd, argv):
                      stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     if cmd[0] == "osascript":
         return "iTerm" if 'tell application "iTerm"' in cmd else "Terminal"
+    if cmd[0] == "open" and cmd[1].startswith("warp://"):
+        return "Warp"
     return cmd[0]
 
 
@@ -2882,6 +2927,12 @@ def focus_commands(env, tty, token=None):
                                         "-o", "/org/gnome/Terminal/SearchProvider",
                                         "-m", "org.gnome.Shell.SearchProvider2.ActivateResult",
                                         m.group(1).replace("_", "-"), "[]", "0"]]))
+    warp = env.get("WARP_TERMINAL_SESSION_UUID") or ""
+    opener = "open" if IS_MAC else "xdg-open"
+    if re.fullmatch(r"[0-9a-fA-F-]{8,64}", warp) and shutil.which(opener):
+        # the URL Warp gives each session as WARP_FOCUS_URL (undocumented). It can't say whether the session
+        # still exists: open succeeds either way, so the id must be the process's own (see warp_session_of)
+        out.append(("Warp", [[opener, f"warp://session/{warp}"]]))
     if IS_MAC and tty:
         t = applescript_str(tty)
         out.append(("iTerm", [["osascript", "-e", 'if application "iTerm" is not running then return "no"',
@@ -2914,12 +2965,23 @@ def tmux_pane_of_tty(tty):
     return next((pane for t, _, pane in (line.partition(" ") for line in out.splitlines()) if t == tty), None)
 
 
+def warp_session_of(pid):
+    """The Warp session id a session's hook saw in the environment of process pid, while it still runs."""
+    for f in STATE_DIR.glob("*.json"):
+        w = load_json(f, {}).get("warp")
+        if isinstance(w, dict) and w.get("pid") == pid and pid_alive(pid, w.get("pid_start")):
+            return w.get("session")
+    return None
+
+
 def focus_terminal(pid, token=None):
     """Switch to the terminal tab running pid. Returns the terminal's name, or None if we can't."""
     env = proc_environ(pid) if USE_PROC else {}
     tty = proc_tty(pid) if (IS_MAC or not USE_PROC) else None
     if not USE_PROC and (pane := tmux_pane_of_tty(tty)):
         env = {"TMUX_PANE": pane}  # no /proc to read TMUX_PANE from: the pane that owns the tty
+    elif not USE_PROC and (warp := warp_session_of(pid)):
+        env = {"WARP_TERMINAL_SESSION_UUID": warp}  # nor WARP_TERMINAL_SESSION_UUID: the hook saved it
     for label, cmds in focus_commands(env, tty if IS_MAC else None, token):
         try:
             rs = [subprocess.run(c, capture_output=True, text=True, timeout=10, env=desktop_env()) for c in cmds]
@@ -3006,7 +3068,7 @@ def cmd_focus(args):
         sys.exit("That session isn't open in a terminal.")
     label = focus_terminal(peer["pid"])
     if not label:
-        sys.exit("Couldn't switch to its tab (supported: Terminal, iTerm, gnome-terminal, tmux).")
+        sys.exit("Couldn't switch to its tab (supported: Terminal, iTerm, Warp, gnome-terminal, tmux).")
     print(f"Switched to its {label} tab.")
 
 
@@ -4147,6 +4209,15 @@ def cmd_hook(_args):
     if not pid_alive(state.get("pid"), state.get("pid_start")):
         if sender:
             state["pid"], state["pid_start"] = sender, proc_start_time(sender)
+    # the Warp tab the session runs in: a hook has the session's environment, which macOS doesn't let the
+    # dashboard read. Not inside tmux, whose server keeps the variables of the tab it was started in
+    warp = os.environ.get("WARP_TERMINAL_SESSION_UUID")
+    if sender and warp and not os.environ.get("TMUX"):
+        # the record's start time was checked just above; another one may belong to an earlier process of that pid
+        start = state.get("pid_start") if state.get("pid") == sender else proc_start_time(sender)
+        state["warp"] = {"pid": sender, "pid_start": start, "session": warp}
+    elif sender and (state.get("warp") or {}).get("pid") == sender:
+        state.pop("warp")
 
     if event == "SessionStart":
         state["status"] = "idle"
